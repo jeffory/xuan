@@ -981,12 +981,25 @@ impl EditorApp {
                     self.start_develop_layer(id);
                 }
                 if !ctx.input(|i| i.raw.hovered_files.is_empty()) {
+                    let accent = ui.palette().accent;
                     painter.rect_stroke(
                         viewport.shrink(5.0),
                         8.0,
-                        Stroke::new(2.0_f32, ui.palette().accent),
+                        Stroke::new(2.0_f32, accent),
                         StrokeKind::Inside,
                     );
+                    // Say what a drop does: the files are not named until they land.
+                    let galley = painter.layout_no_wrap(
+                        tr("Drop to add images").into(),
+                        egui::FontId::proportional(13.0),
+                        Color32::WHITE,
+                    );
+                    let label = Rect::from_center_size(
+                        pos2(viewport.center().x, viewport.top() + 28.0),
+                        galley.size() + vec2(20.0, 10.0),
+                    );
+                    painter.rect_filled(label, label.height() * 0.5, accent);
+                    painter.galley(label.center() - galley.size() * 0.5, galley, Color32::WHITE);
                 }
                 // The Navigator is drawn before the canvas, so it saw last frame's view.
                 // A collapsed or hidden Navigator draws nothing and needs no repaint.

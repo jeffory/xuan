@@ -6257,3 +6257,110 @@ fn spot_healing_is_one_undo_step_and_leaves_masks_alone() {
     );
     assert_eq!(app.status, "Spot Healing works on layer pixels, not masks");
 }
+
+#[test]
+fn dropped_files_inserted_together_undo_as_one_step() {
+    let (_directory, image, _) = drop_fixture();
+    let second = image.with_file_name("second.png");
+    std::fs::copy(&image, &second).unwrap();
+    let (_, mut app) = app_with_document();
+    let layers = app.session().unwrap().document.layers.len();
+    app.queue_drop(vec![image.clone(), second]);
+    app.process_drops();
+    app.drop_choose_for_test(Some(true));
+    assert!(app.error.is_none(), "{:?}", app.error);
+    assert_eq!(app.session().unwrap().document.layers.len(), layers + 2);
+    assert_eq!(app.status, "Insert Layers");
+    app.command("undo");
+    assert_eq!(app.session().unwrap().document.layers.len(), layers);
+    app.command("redo");
+    assert_eq!(app.session().unwrap().document.layers.len(), layers + 2);
+
+    // A file that cannot be read leaves no empty step behind.
+    let broken = image.with_file_name("broken.png");
+    std::fs::write(&broken, b"not a png").unwrap();
+    app.queue_drop(vec![broken.clone(), broken]);
+    app.process_drops();
+    app.drop_choose_for_test(Some(true));
+    assert!(app.error.take().is_some());
+    app.command("undo");
+    assert_eq!(app.session().unwrap().document.layers.len(), layers);
+}
+
+#[test]
+fn dropped_images_centre_on_the_drop_point_and_stay_on_the_canvas() {
+    let (_directory, image, _) = drop_fixture();
+    let (_, mut app) = app_with_document();
+    // A 20×16 canvas drawn at 2× from (100, 50), in a viewport that also shows the margin.
+    app.session_mut().unwrap().zoom = 2.0;
+    app.canvas_rect = Some(egui::Rect::from_min_size(
+        egui::pos2(100.0, 50.0),
+        egui::vec2(40.0, 32.0),
+    ));
+    app.canvas_viewport = Some(egui::Rect::from_min_size(
+        egui::pos2(0.0, 0.0),
+        egui::vec2(300.0, 200.0),
+    ));
+    let drop_at = |app: &mut EditorApp, at: egui::Pos2| {
+        let file = egui::DroppedFile {
+            path: Some(image.clone()),
+            ..Default::default()
+        };
+        app.queue_dropped_files(vec![file], Some(at));
+        app.process_drops();
+        app.drop_choose_for_test(Some(true));
+        let layer = app.session().unwrap().document.active().unwrap();
+        (layer.transform.x, layer.transform.y)
+    };
+    // The 6×4 image centres on document point (5, 4).
+    assert_eq!(drop_at(&mut app, egui::pos2(110.0, 58.0)), (2.0, 2.0));
+    // Past the canvas's bottom right, it centres on that corner.
+    assert_eq!(drop_at(&mut app, egui::pos2(250.0, 150.0)), (17.0, 14.0));
+    // Off the canvas viewport (over a panel), it centres on the canvas as before.
+    assert_eq!(drop_at(&mut app, egui::pos2(400.0, 20.0)), (7.0, 6.0));
+    // Opening a file dialog's images as layers is not affected by the last drop.
+    app.insert_files(std::slice::from_ref(&image));
+    let layer = app.session().unwrap().document.active().unwrap();
+    assert_eq!((layer.transform.x, layer.transform.y), (7.0, 6.0));
+}
+
+#[test]
+fn images_dropped_as_bytes_insert_or_open_like_files() {
+    let mut png = Vec::new();
+    RgbaImage::from_pixel(3, 2, image::Rgba([1, 2, 3, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let bytes = |bytes: &[u8]| egui::DroppedFile {
+        mime: "image/png".into(),
+        bytes: Some(bytes.into()),
+        ..Default::default()
+    };
+
+    // With nothing open, the image opens as a new unsaved document.
+    let (_, mut app) = app();
+    app.queue_dropped_files(vec![bytes(&png)], None);
+    app.process_drops();
+    assert!(app.dialog.is_none());
+    assert_eq!(app.sessions.len(), 1);
+    assert_eq!(app.sessions[0].title, "Dropped image");
+    assert_eq!(app.sessions[0].document.width, 3);
+    assert!(app.sessions[0].history.dirty());
+
+    // Onto a document, it asks like a file and inserts as a layer.
+    let (_, mut app) = app_with_document();
+    let layers = app.session().unwrap().document.layers.len();
+    app.queue_dropped_files(vec![bytes(&png)], None);
+    app.process_drops();
+    assert!(app.dialog == Some(Dialog::DropChoice));
+    app.drop_choose_for_test(Some(true));
+    let document = &app.session().unwrap().document;
+    assert_eq!(document.layers.len(), layers + 1);
+    let layer = document.active().unwrap();
+    assert_eq!(layer.name, "Dropped image");
+    assert_eq!(layer.pixels.as_deref().unwrap().dimensions(), (3, 2));
+
+    // Bytes that are not an image say so and queue nothing.
+    app.queue_dropped_files(vec![bytes(b"nonsense")], None);
+    assert!(app.error.is_some());
+    assert!(app.pending_drops.is_empty());
+}

@@ -12,11 +12,20 @@ use wayland_server::protocol::{
 use wayland_server::{Client, DataInit, Display, DisplayHandle, GlobalDispatch, New, Resource};
 
 const LIST: &str = "file:///tmp/a%20photo.png\r\n# a comment\r\nfile:///tmp/second.jpg\r\nhttps://example.com/remote.png\r\n";
+/// What a browser offers for an image dragged out of a page: its address, not a file.
+const REMOTE_LIST: &str = "https://example.com/photo.png\r\n";
+/// Stands in for an encoded image; the listener passes the bytes on without decoding them.
+const IMAGE: &[u8] = b"image bytes";
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a test channel carries a handful"
+)]
 enum ServerEvent {
     Surface(wl_surface::WlSurface),
-    /// The client's data device and two offers to drag onto it.
-    Device(server_device::WlDataDevice, [server_offer::WlDataOffer; 2]),
+    /// The client's data device and offers to drag onto it, each holding the
+    /// `text/uri-list` it gives: two of files, then three of a remote link.
+    Device(server_device::WlDataDevice, [server_offer::WlDataOffer; 5]),
     Accepted(Option<String>),
     Finished,
 }
@@ -77,26 +86,29 @@ impl wayland_server::Dispatch<server_manager::WlDataDeviceManager, ()> for Serve
     ) {
         if let server_manager::Request::GetDataDevice { id, .. } = request {
             let device = init.init(id, ());
-            let offer = || {
+            let offer = |list: &'static str| {
                 client
-                    .create_resource::<server_offer::WlDataOffer, (), Self>(display, 3, ())
+                    .create_resource::<server_offer::WlDataOffer, &'static str, Self>(
+                        display, 3, list,
+                    )
                     .unwrap()
             };
+            let offers = [LIST, LIST, REMOTE_LIST, REMOTE_LIST, REMOTE_LIST].map(offer);
             state
                 .events
-                .send(ServerEvent::Device(device, [offer(), offer()]))
+                .send(ServerEvent::Device(device, offers))
                 .unwrap();
         }
     }
 }
 
-impl wayland_server::Dispatch<server_offer::WlDataOffer, ()> for ServerState {
+impl wayland_server::Dispatch<server_offer::WlDataOffer, &'static str> for ServerState {
     fn request(
         state: &mut Self,
         _: &Client,
         _: &server_offer::WlDataOffer,
         request: server_offer::Request,
-        _: &(),
+        list: &&'static str,
         _: &DisplayHandle,
         _: &mut DataInit<'_, Self>,
     ) {
@@ -105,9 +117,14 @@ impl wayland_server::Dispatch<server_offer::WlDataOffer, ()> for ServerState {
                 state.events.send(ServerEvent::Accepted(mime_type)).unwrap();
             }
             server_offer::Request::Receive { mime_type, fd } => {
-                assert_eq!(mime_type, URI_LIST);
+                let bytes = if mime_type == URI_LIST {
+                    list.as_bytes()
+                } else {
+                    assert!(mime_type.starts_with("image/"), "{mime_type}");
+                    IMAGE
+                };
                 // Dropping the file closes the source's end, which ends the read.
-                std::fs::File::from(fd).write_all(LIST.as_bytes()).unwrap();
+                std::fs::File::from(fd).write_all(bytes).unwrap();
             }
             server_offer::Request::Finish => state.events.send(ServerEvent::Finished).unwrap(),
             _ => {}
@@ -225,7 +242,8 @@ fn files_dragged_over_the_window_hover_and_drop_and_other_drags_are_refused() {
         egui::Context::default(),
     )
     .unwrap();
-    let ServerEvent::Device(device, [first, second]) = events_rx.recv_timeout(timeout).unwrap()
+    let ServerEvent::Device(device, [first, second, image, both, remote]) =
+        events_rx.recv_timeout(timeout).unwrap()
     else {
         panic!()
     };
@@ -258,15 +276,58 @@ fn files_dragged_over_the_window_hover_and_drop_and_other_drags_are_refused() {
     display_handle.flush_clients().unwrap();
     assert_eq!(
         drops.recv_timeout(timeout).unwrap(),
-        DropEvent::Drop(vec![
-            PathBuf::from("/tmp/a photo.png"),
-            PathBuf::from("/tmp/second.jpg")
-        ])
+        DropEvent::Drop(
+            Payload::Files(vec![
+                PathBuf::from("/tmp/a photo.png"),
+                PathBuf::from("/tmp/second.jpg")
+            ]),
+            egui::pos2(20.0, 20.0)
+        )
     );
     assert!(matches!(
         events_rx.recv_timeout(timeout).unwrap(),
         ServerEvent::Finished
     ));
+
+    // An image with no file is taken as its bytes, in the best type offered.
+    let mut drag = |offer: &server_offer::WlDataOffer, types: &[&str], serial: u32| {
+        device.data_offer(offer);
+        for kind in types {
+            offer.offer((*kind).into());
+        }
+        device.enter(serial, &server_surface, 5.0, 6.0, Some(offer));
+        device.drop();
+        display_handle.flush_clients().unwrap();
+        let ServerEvent::Accepted(accepted) = events_rx.recv_timeout(timeout).unwrap() else {
+            panic!()
+        };
+        assert_eq!(drops.recv_timeout(timeout).unwrap(), DropEvent::Hover);
+        let dropped = drops.recv_timeout(timeout).unwrap();
+        assert!(matches!(
+            events_rx.recv_timeout(timeout).unwrap(),
+            ServerEvent::Finished
+        ));
+        (accepted, dropped)
+    };
+    let image_drop =
+        |mime| DropEvent::Drop(Payload::Image(mime, IMAGE.to_vec()), egui::pos2(5.0, 6.0));
+    assert_eq!(
+        drag(&image, &["text/plain", "image/jpeg", "image/png"], 4),
+        (Some("image/png".into()), image_drop("image/png"))
+    );
+    // A browser's remote link falls back to the image it also offers.
+    assert_eq!(
+        drag(&both, &[URI_LIST, "image/webp"], 5),
+        (Some(URI_LIST.into()), image_drop("image/webp"))
+    );
+    // A remote link alone is reported, so the editor can say why nothing happened.
+    assert_eq!(
+        drag(&remote, &[URI_LIST], 6),
+        (
+            Some(URI_LIST.into()),
+            DropEvent::Drop(Payload::Remote, egui::pos2(5.0, 6.0))
+        )
+    );
 
     stop.send(()).unwrap();
     let (joined_tx, joined_rx) = mpsc::channel();
@@ -297,27 +358,54 @@ fn hover_and_drops_reach_egui_as_the_files_winit_reports_elsewhere() {
     };
     sender.send(DropEvent::Hover).unwrap();
     let mut input = egui::RawInput::default();
-    drops.update(&mut input);
+    assert_eq!(drops.update(&mut input, 1.0), None);
     assert_eq!(input.hovered_files.len(), 1);
     // Hovering lasts until the drag leaves or drops, not one frame.
     let mut input = egui::RawInput::default();
-    drops.update(&mut input);
+    drops.update(&mut input, 1.0);
     assert_eq!(input.hovered_files.len(), 1);
 
+    let at = egui::pos2(40.0, 30.0);
     sender
-        .send(DropEvent::Drop(vec![PathBuf::from("/tmp/photo.png")]))
+        .send(DropEvent::Drop(
+            Payload::Files(vec![PathBuf::from("/tmp/photo.png")]),
+            at,
+        ))
         .unwrap();
     let mut input = egui::RawInput::default();
-    drops.update(&mut input);
+    // The point is in logical pixels; egui's zoom turns it into points.
+    assert_eq!(
+        drops.update(&mut input, 2.0),
+        Some(Landing {
+            at: Some(egui::pos2(20.0, 15.0)),
+            remote: false
+        })
+    );
     assert!(input.hovered_files.is_empty());
     assert_eq!(
         input.dropped_files[0].path.as_deref(),
         Some(std::path::Path::new("/tmp/photo.png"))
     );
 
+    // Image bytes arrive as a dropped file with no path; remote links only as a landing.
+    sender
+        .send(DropEvent::Drop(
+            Payload::Image("image/png", IMAGE.to_vec()),
+            at,
+        ))
+        .unwrap();
+    sender.send(DropEvent::Drop(Payload::Remote, at)).unwrap();
+    let mut input = egui::RawInput::default();
+    assert!(drops.update(&mut input, 1.0).unwrap().remote);
+    let [file] = input.dropped_files.as_slice() else {
+        panic!()
+    };
+    assert!(file.path.is_none() && file.mime == "image/png");
+    assert_eq!(file.bytes.as_deref(), Some(IMAGE));
+
     sender.send(DropEvent::Hover).unwrap();
     sender.send(DropEvent::Leave).unwrap();
     let mut input = egui::RawInput::default();
-    drops.update(&mut input);
+    assert_eq!(drops.update(&mut input, 1.0), None);
     assert!(input.hovered_files.is_empty() && input.dropped_files.is_empty());
 }

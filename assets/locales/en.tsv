@@ -639,6 +639,11 @@ Add dropped files
 Insert the dropped file as a layer, or open it as a new document?
 Insert the dropped files as layers, or open them as new documents?
 Open as new document
+Insert Layers
+Dropped image
+Could not open the dropped image
+Only local files and images can be dropped, not links
+Drop to add images
 Insert as layer
 Pixel Grid
 Show pixel grid above
