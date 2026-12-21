@@ -13,6 +13,7 @@ use xuan::{
 };
 
 use super::{Dialog, EditorApp, Session, theme::PaletteExt as _, widgets};
+use image::RgbaImage;
 
 /// Raster formats a collage's photos are read from; portal filters may be case-sensitive.
 const PHOTO_EXTENSIONS: [&str; 11] = [
@@ -172,9 +173,25 @@ impl EditorApp {
     /// Inserts files as layers, one after another; in a collage, images fill the active cell
     /// and then the empty cells after it.
     pub(super) fn insert_files(&mut self, paths: &[PathBuf]) {
+        self.insert_layers(paths, Vec::new());
+    }
+
+    /// Inserts files, then images that have no file, as layers. Several undo as one step.
+    pub(super) fn insert_layers(&mut self, paths: &[PathBuf], images: Vec<(String, RgbaImage)>) {
         self.collage_filled = None;
-        for path in paths {
-            self.open_path(path, true);
+        let count = paths.len() + images.len();
+        let insert = |app: &mut Self| {
+            for path in paths {
+                app.open_path(path, true);
+            }
+            for (name, pixels) in images {
+                app.insert_image_layer(name, pixels);
+            }
+        };
+        if count > 1 {
+            self.group_edits(tr("Insert Layers"), insert);
+        } else {
+            insert(self);
         }
         self.collage_filled = None;
     }

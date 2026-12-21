@@ -115,7 +115,8 @@ fn images_inserted_as_layers_fill_the_active_cell_then_the_empty_ones() {
     let before = app.session().unwrap().history.revision;
     app.insert_files(&paths);
     assert!(app.error.is_none(), "{:?}", app.error);
-    assert_eq!(app.session().unwrap().history.revision, before + 3);
+    // The three images are one undo step.
+    assert_eq!(app.session().unwrap().history.revision, before + 1);
     assert!(collage::is_empty(document(&app), cells[0]));
     assert_eq!(pixel(&app, 145, 45), [255, 0, 0, 255]);
     assert_eq!(pixel(&app, 55, 115), [0, 255, 0, 255]);

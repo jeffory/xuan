@@ -1,13 +1,35 @@
 use std::path::{Path, PathBuf};
 
+use image::RgbaImage;
+use uuid::Uuid;
 use xuan::i18n::tr;
 
-use super::{Dialog, EditorApp, widgets};
+use super::{Dialog, Document, EditorApp, Layer, Point, Session, widgets};
+
+/// Everything dropped together: files, images that came as bytes (dragged out of a
+/// browser), and where on which document it landed, if the platform says.
+#[derive(Default)]
+pub(super) struct Dropped {
+    pub(super) paths: Vec<PathBuf>,
+    pub(super) images: Vec<(String, RgbaImage)>,
+    pub(super) at: Option<(Uuid, Point)>,
+}
+
+impl From<Vec<PathBuf>> for Dropped {
+    fn from(paths: Vec<PathBuf>) -> Self {
+        Self {
+            paths,
+            ..Default::default()
+        }
+    }
+}
 
 /// A drop waiting on the "insert as layer or open as new document" choice.
 pub(super) struct DropPrompt {
     images: Vec<PathBuf>,
+    pixels: Vec<(String, RgbaImage)>,
     projects: Vec<PathBuf>,
+    at: Option<(Uuid, Point)>,
 }
 
 fn is_project(path: &Path) -> bool {
@@ -36,38 +58,79 @@ impl EditorApp {
     }
 
     /// Queues one drop (all files dropped together) for handling.
-    pub(super) fn queue_drop(&mut self, paths: Vec<PathBuf>) {
+    pub(super) fn queue_drop(&mut self, drop: impl Into<Dropped>) {
+        let drop = drop.into();
         // A folder or zip dropped on Manage Plugins or the install window is
         // a plugin to install, not a document to open.
         if matches!(self.dialog, Some(Dialog::Plugins | Dialog::PluginInstall))
-            && let [path] = paths.as_slice()
+            && drop.images.is_empty()
+            && let [path] = drop.paths.as_slice()
             && super::plugin_install::installable(path)
         {
             self.stage_plugin_install(&path.clone());
             return;
         }
-        if !paths.is_empty() {
-            self.pending_drops.push_back(paths);
+        if !drop.paths.is_empty() || !drop.images.is_empty() {
+            self.pending_drops.push_back(drop);
         }
+    }
+
+    /// Queues what egui reports dropped this frame; `at` is where it landed, in points.
+    pub(super) fn queue_dropped_files(
+        &mut self,
+        files: Vec<egui::DroppedFile>,
+        at: Option<egui::Pos2>,
+    ) {
+        let mut drop = Dropped {
+            at: at.and_then(|at| self.drop_point(at)),
+            ..Default::default()
+        };
+        for file in files {
+            if let Some(path) = file.path {
+                drop.paths.push(path);
+            } else if let Some(bytes) = file.bytes {
+                match decode(&bytes) {
+                    Ok(pixels) => drop.images.push((tr("Dropped image").into(), pixels)),
+                    Err(error) => {
+                        self.error = Some(format!(
+                            "{}\n\n{error:#}",
+                            tr("Could not open the dropped image")
+                        ));
+                    }
+                }
+            }
+        }
+        self.queue_drop(drop);
+    }
+
+    /// The document point under `at` when it is over the canvas, with that document's id.
+    fn drop_point(&self, at: egui::Pos2) -> Option<(Uuid, Point)> {
+        let session = self.session()?;
+        if !self.canvas_viewport?.contains(at) {
+            return None;
+        }
+        let origin = self.canvas_rect?.min;
+        let point = (at - origin) / session.zoom;
+        Some((session.document.id, Point::new(point.x, point.y)))
     }
 
     /// Handles queued drops until one needs a dialog or the window becomes busy.
     pub(super) fn process_drops(&mut self) {
         // Develop cannot take layers or other documents, so drops wait for it to close.
         while !self.drops_blocked() && self.develop.is_none() {
-            let Some(paths) = self.pending_drops.pop_front() else {
+            let Some(drop) = self.pending_drops.pop_front() else {
                 return;
             };
-            self.handle_drop(paths);
+            self.handle_drop(drop);
         }
     }
 
-    fn handle_drop(&mut self, mut paths: Vec<PathBuf>) {
+    fn handle_drop(&mut self, mut drop: Dropped) {
         // A lookup table opens the adjustment dialog; the rest of the drop waits for it.
-        if let Some(index) = paths.iter().position(|p| is_lookup_table(p)) {
-            let table = paths.remove(index);
-            if !paths.is_empty() {
-                self.pending_drops.push_front(paths);
+        if let Some(index) = drop.paths.iter().position(|p| is_lookup_table(p)) {
+            let table = drop.paths.remove(index);
+            if !drop.paths.is_empty() || !drop.images.is_empty() {
+                self.pending_drops.push_front(drop);
             }
             if self.sessions.is_empty() {
                 self.error = Some(tr("Open an image before adding a colour lookup table").into());
@@ -76,15 +139,25 @@ impl EditorApp {
             }
             return;
         }
-        let (projects, images): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| is_project(p));
-        if images.is_empty() || self.sessions.is_empty() {
-            for path in projects.into_iter().chain(images) {
-                self.open_path(&path, false);
+        let (projects, images): (Vec<_>, Vec<_>) =
+            drop.paths.into_iter().partition(|p| is_project(p));
+        let prompt = DropPrompt {
+            images,
+            pixels: drop.images,
+            projects,
+            at: drop.at,
+        };
+        if prompt.count() == 0 || self.sessions.is_empty() {
+            for path in prompt.projects.iter().chain(&prompt.images) {
+                self.open_path(path, false);
+            }
+            for (name, pixels) in prompt.pixels {
+                self.open_image_document(name, pixels);
             }
             return;
         }
         // Projects open after the choice so layers land in the document that was open.
-        self.drop_prompt = Some(DropPrompt { images, projects });
+        self.drop_prompt = Some(prompt);
         self.dialog = Some(Dialog::DropChoice);
     }
 
@@ -93,7 +166,7 @@ impl EditorApp {
             self.dialog = None;
             return;
         };
-        let count = prompt.images.len();
+        let count = prompt.count();
         let mut choice = None;
         widgets::Window::new(tr("Add dropped files"))
             .default_width(420.0)
@@ -139,10 +212,21 @@ impl EditorApp {
     fn finish_drop(&mut self, prompt: DropPrompt, choice: Option<bool>) {
         self.dialog = None;
         match choice {
-            Some(true) => self.insert_files(&prompt.images),
+            Some(true) => {
+                let current = self.session().map(|s| s.document.id);
+                self.place_at = prompt
+                    .at
+                    .filter(|(document, _)| Some(*document) == current)
+                    .map(|(_, point)| point);
+                self.insert_layers(&prompt.images, prompt.pixels);
+                self.place_at = None;
+            }
             Some(false) => {
                 for path in &prompt.images {
                     self.open_path(path, false);
+                }
+                for (name, pixels) in prompt.pixels {
+                    self.open_image_document(name, pixels);
                 }
             }
             None => {}
@@ -151,6 +235,41 @@ impl EditorApp {
             self.open_path(path, false);
         }
     }
+
+    /// Opens pixels that have no file as a new, unsaved document.
+    fn open_image_document(&mut self, name: String, pixels: RgbaImage) {
+        let document = Document::new(pixels.width(), pixels.height()).map(|mut document| {
+            let layer = Layer::image(name.clone(), pixels);
+            document.select(layer.id, false);
+            document.layers = vec![layer];
+            document
+        });
+        match document {
+            Ok(document) => {
+                let mut session = Session::new(document, name, None);
+                session.history.mark_modified();
+                self.sessions.push(session);
+                self.current = self.sessions.len() - 1;
+                self.mask_target = false;
+            }
+            Err(error) => self.error = Some(format!("{error:#}")),
+        }
+    }
+}
+
+impl DropPrompt {
+    /// How many images the drop would insert or open.
+    fn count(&self) -> usize {
+        self.images.len() + self.pixels.len()
+    }
+}
+
+/// Decodes an image dragged in as bytes, refusing sizes Xuan cannot hold.
+fn decode(bytes: &[u8]) -> anyhow::Result<RgbaImage> {
+    let reader = || image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format();
+    let (width, height) = reader()?.into_dimensions()?;
+    xuan::document::validate_size(width, height)?;
+    Ok(reader()?.decode()?.to_rgba8())
 }
 
 #[cfg(test)]

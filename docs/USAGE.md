@@ -603,6 +603,14 @@ a prompt; in a mixed drop they open after you answer, even if you cancel. Drops
 that arrive while a dialog, background job, error, save prompt, or Develop is
 open are queued and handled once it closes.
 
+Several images inserted together are one undo step (**Insert Layers**). On
+Wayland, Xuan knows where the drop landed: images dropped on the canvas are
+centred on that point, or on the nearest edge of the canvas when dropped in the
+margin around it. Elsewhere, and on X11, Windows and macOS, they are centred on
+the canvas. Also on Wayland, an image dragged out of a web browser (PNG, WebP,
+JPEG or GIF) is added as an image named "Dropped image". A drag that holds only
+a web address, with no image, is not downloaded; the status bar says so.
+
 ### Files changed by other programs
 
 When another program changes an open `.xuan` project on disk (a script, a sync tool, a Git

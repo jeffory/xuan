@@ -637,6 +637,11 @@ Add dropped files	添加拖入的文件
 Insert the dropped file as a layer, or open it as a new document?	将拖入的文件插入为图层，还是作为新文档打开？
 Insert the dropped files as layers, or open them as new documents?	将拖入的文件插入为图层，还是作为新文档打开？
 Open as new document	作为新文档打开
+Insert Layers	插入图层
+Dropped image	拖入的图像
+Could not open the dropped image	无法打开拖入的图像
+Only local files and images can be dropped, not links	只能拖入本地文件和图像，不能拖入链接
+Drop to add images	拖放以添加图像
 Insert as layer	插入为图层
 Pixel Grid	像素网格
 Show pixel grid above	显示像素网格的缩放比例高于

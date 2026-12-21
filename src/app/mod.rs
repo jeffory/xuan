@@ -765,7 +765,14 @@ pub struct EditorApp {
     tab_strip: tabs::TabStrip,
     close_app: bool,
     drop_prompt: Option<drops::DropPrompt>,
-    pending_drops: std::collections::VecDeque<Vec<PathBuf>>,
+    pending_drops: std::collections::VecDeque<drops::Dropped>,
+    /// Where the last drop landed, in points, until that frame queues it.
+    drop_at: Option<Pos2>,
+    /// The document point images inserted as layers are centred on, instead of the canvas centre.
+    place_at: Option<Point>,
+    /// While set, `edit` leaves its step open so several edits undo together,
+    /// and counts the edits that succeeded.
+    grouping_edits: Option<usize>,
     allow_close: bool,
     /// When set, `command` only records its name here (UI tests avoid native dialogs this way).
     #[cfg(test)]
@@ -1016,6 +1023,9 @@ impl EditorApp {
             close_app: false,
             drop_prompt: None,
             pending_drops: Default::default(),
+            drop_at: None,
+            place_at: None,
+            grouping_edits: None,
             allow_close: false,
             #[cfg(test)]
             command_trace: None,
@@ -1103,6 +1113,7 @@ impl EditorApp {
     }
 
     fn edit(&mut self, name: &str, operation: impl FnOnce(&mut Document) -> Result<()>) {
+        let grouping = self.grouping_edits.is_some();
         let Some(session) = self.session_mut() else {
             return;
         };
@@ -1113,8 +1124,13 @@ impl EditorApp {
             Ok(()) => {
                 session.document.promote_image_masks();
                 session.document.release_clipping_cycles();
-                session.commit();
+                if !grouping {
+                    session.commit();
+                }
                 session.invalidate();
+                if let Some(count) = &mut self.grouping_edits {
+                    *count += 1;
+                }
                 self.status = name.into();
             }
             Err(error) => {
@@ -1197,6 +1213,59 @@ impl EditorApp {
         opened
     }
 
+    /// Adds an image as a layer: into the collage cell it fills, else centred on
+    /// `place_at` (kept on the canvas) or on the canvas.
+    fn insert_image_layer(&mut self, name: String, image: RgbaImage) {
+        if let Some(cell) = self.import_cell() {
+            self.edit(tr("Place in Cell"), |doc| {
+                xuan::collage::place(doc, cell, Layer::image(name, image)).map(|_| ())
+            });
+            self.collage_filled = Some(cell);
+            return;
+        }
+        let at = self.place_at;
+        self.edit(tr("Import Image"), |doc| {
+            let mut layer = Layer::image(name, image);
+            let (width, height) = (doc.width as f32, doc.height as f32);
+            let centre = at.map_or(Point::new(width * 0.5, height * 0.5), |at| {
+                Point::new(at.x.clamp(0.0, width), at.y.clamp(0.0, height))
+            });
+            layer.transform.x = centre.x - layer.transform.width * 0.5;
+            layer.transform.y = centre.y - layer.transform.height * 0.5;
+            doc.insert(layer);
+            Ok(())
+        });
+    }
+
+    /// Runs `edits` on the current document as one undo step named `name`. An edit
+    /// that fails cancels the whole step, and a step that changed nothing is dropped.
+    fn group_edits(&mut self, name: &str, edits: impl FnOnce(&mut Self)) {
+        let Some(session) = self.session_mut() else {
+            edits(self);
+            return;
+        };
+        if session.history.pending_document().is_some() {
+            // Another edit is still open; these become part of it.
+            edits(self);
+            return;
+        }
+        session.history.begin(name, &session.document);
+        let document = session.document.id;
+        self.grouping_edits = Some(0);
+        edits(self);
+        let changed = self.grouping_edits.take().is_some_and(|count| count > 0);
+        let Some(session) = self.sessions.iter_mut().find(|s| s.document.id == document) else {
+            return;
+        };
+        if changed && session.history.pending_document().is_some() {
+            session.commit();
+            session.invalidate();
+            self.status = name.into();
+        } else if session.history.pending_document().is_some() {
+            session.history.cancel(&mut session.document);
+        }
+    }
+
     fn open_path_unchecked(&mut self, path: &Path, as_layer: bool) {
         if xuan::raw::is_raw(path) {
             self.queue_raw(path, as_layer);
@@ -1232,22 +1301,7 @@ impl EditorApp {
                             .unwrap_or_default()
                             .to_string_lossy()
                             .to_string();
-                        // In a collage, the image fills a cell.
-                        if let Some(cell) = self.import_cell() {
-                            self.edit(tr("Place in Cell"), |doc| {
-                                xuan::collage::place(doc, cell, Layer::image(name, image))
-                                    .map(|_| ())
-                            });
-                            self.collage_filled = Some(cell);
-                            return Ok(None);
-                        }
-                        self.edit(tr("Import Image"), |doc| {
-                            let mut layer = Layer::image(name, image);
-                            layer.transform.x = (doc.width as f32 - layer.transform.width) * 0.5;
-                            layer.transform.y = (doc.height as f32 - layer.transform.height) * 0.5;
-                            doc.insert(layer);
-                            Ok(())
-                        });
+                        self.insert_image_layer(name, image);
                         return Ok(None);
                     }
                     let mut document = Document::new(image.width(), image.height())?;
@@ -2235,8 +2289,13 @@ impl eframe::App for EditorApp {
             self.pen_samples = tablet.update(ctx, input);
         }
         #[cfg(target_os = "linux")]
-        if let Some(drops) = &mut self.file_drops {
-            drops.update(input);
+        if let Some(drops) = &mut self.file_drops
+            && let Some(landing) = drops.update(input, ctx.zoom_factor())
+        {
+            self.drop_at = landing.at;
+            if landing.remote {
+                self.status = tr("Only local files and images can be dropped, not links").into();
+            }
         }
     }
 
@@ -2336,7 +2395,10 @@ impl EditorApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-        self.queue_drop(dropped.into_iter().filter_map(|f| f.path).collect());
+        let at = self.drop_at.take();
+        if !dropped.is_empty() {
+            self.queue_dropped_files(dropped, at);
+        }
         if self.job.is_some()
             && self.dialog.is_none()
             && self.develop_close_requested.is_none()

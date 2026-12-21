@@ -5,6 +5,8 @@
 //! display, on a queue of its own, as the tablet bridge does for pens. What it
 //! hears goes into egui's raw input as the hovered and dropped files winit
 //! reports elsewhere, so the rest of the editor does not tell them apart.
+//! Wayland also says where the drop landed and can carry an image's own bytes
+//! (a picture dragged out of a browser), which winit never reports.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -26,17 +28,39 @@ use wayland_client::{
 
 /// The type file managers offer dragged files as: one `file://` URI a line.
 const URI_LIST: &str = "text/uri-list";
+/// Image types taken when a drag has no local file, most preferred first.
+const IMAGE_TYPES: [&str; 4] = ["image/png", "image/webp", "image/jpeg", "image/gif"];
 /// More than any real drag's list of files; a source cannot make Xuan read without end.
 const MAX_LIST_BYTES: u64 = 1024 * 1024;
+/// More than any image Xuan could open; larger ones are refused rather than read on.
+const MAX_IMAGE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// What a drop carried.
+#[derive(Debug, PartialEq)]
+enum Payload {
+    Files(Vec<PathBuf>),
+    /// An image's encoded bytes, with their type.
+    Image(&'static str, Vec<u8>),
+    /// Only links to files elsewhere, which Xuan does not download.
+    Remote,
+}
 
 #[derive(Debug, PartialEq)]
 enum DropEvent {
-    /// Files are being dragged over the window.
+    /// Files or an image are being dragged over the window.
     Hover,
     /// The drag left the window or was cancelled.
     Leave,
-    /// The files were dropped.
-    Drop(Vec<PathBuf>),
+    /// Something was dropped at this point, in surface-local logical pixels.
+    Drop(Payload, egui::Pos2),
+}
+
+/// Where the last drop landed and whether it held only remote links.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Landing {
+    /// In egui points.
+    pub(super) at: Option<egui::Pos2>,
+    pub(super) remote: bool,
 }
 
 pub(super) struct FileDrops {
@@ -89,20 +113,39 @@ impl FileDrops {
         }
     }
 
-    /// Adds what was dragged or dropped since the last frame to egui's input.
-    pub(super) fn update(&mut self, input: &mut egui::RawInput) {
+    /// Adds what was dragged or dropped since the last frame to egui's input,
+    /// and says where it landed; `zoom` is egui's zoom factor.
+    pub(super) fn update(&mut self, input: &mut egui::RawInput, zoom: f32) -> Option<Landing> {
+        let mut landing = None;
         loop {
             match self.receiver.try_recv() {
                 Ok(DropEvent::Hover) => self.hovering = true,
                 Ok(DropEvent::Leave) => self.hovering = false,
-                Ok(DropEvent::Drop(paths)) => {
+                Ok(DropEvent::Drop(payload, at)) => {
                     self.hovering = false;
-                    input
-                        .dropped_files
-                        .extend(paths.into_iter().map(|path| egui::DroppedFile {
-                            path: Some(path),
-                            ..Default::default()
-                        }));
+                    let mut land = Landing {
+                        at: Some(egui::pos2(at.x / zoom, at.y / zoom)),
+                        remote: false,
+                    };
+                    match payload {
+                        Payload::Files(paths) => {
+                            input.dropped_files.extend(paths.into_iter().map(|path| {
+                                egui::DroppedFile {
+                                    path: Some(path),
+                                    ..Default::default()
+                                }
+                            }))
+                        }
+                        Payload::Image(mime, bytes) => {
+                            input.dropped_files.push(egui::DroppedFile {
+                                mime: mime.into(),
+                                bytes: Some(bytes.into()),
+                                ..Default::default()
+                            });
+                        }
+                        Payload::Remote => land.remote = true,
+                    }
+                    landing = Some(land);
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
@@ -118,6 +161,7 @@ impl FileDrops {
                 ..Default::default()
             });
         }
+        landing
     }
 }
 
@@ -161,6 +205,7 @@ fn start(connection: Connection, surface: usize, context: egui::Context) -> Resu
                 seats: HashMap::new(),
                 offers: HashMap::new(),
                 drag: None,
+                position: egui::Pos2::ZERO,
             };
             if ready_tx.send(Ok(stop)).is_ok()
                 && let Err(error) = event_loop.run(None, &mut state, |_| {})
@@ -218,8 +263,10 @@ struct DropState {
     seats: HashMap<u32, Seat>,
     /// Every offer announced and not yet used up, with the types it comes in.
     offers: HashMap<ObjectId, (wl_data_offer::WlDataOffer, Vec<String>)>,
-    /// The offer of files being dragged over the window.
-    drag: Option<wl_data_offer::WlDataOffer>,
+    /// The offer being dragged over the window, with the types it comes in.
+    drag: Option<(wl_data_offer::WlDataOffer, Vec<String>)>,
+    /// Where the drag is over the window, in surface-local logical pixels.
+    position: egui::Pos2,
 }
 
 impl DropState {
@@ -246,60 +293,38 @@ impl DropState {
 
     /// Ends a drag over the window that did not drop.
     fn end_drag(&mut self) {
-        if let Some(offer) = self.drag.take() {
-            self.forget(&offer);
+        if let Some((offer, _)) = self.drag.take() {
+            offer.destroy();
             self.send(DropEvent::Leave);
         }
     }
 
-    /// Asks the source for the dropped files and reads them off the event loop:
+    /// Asks the source for what was dropped and reads it off the event loop:
     /// the source writes when it gets to it, and other events must not wait.
     fn take_drop(&mut self) {
-        let Some(offer) = self.drag.take() else {
+        let Some((offer, types)) = self.drag.take() else {
             return;
         };
-        self.offers.remove(&offer.id());
-        let pipe = std::io::pipe().and_then(|(reader, writer)| {
-            offer.receive(URI_LIST.into(), std::os::fd::AsFd::as_fd(&writer));
-            // The source must hold the only open write end, or the read never ends.
-            self.connection
-                .flush()
-                .map_err(|error| std::io::Error::other(error.to_string()))?;
-            Ok(reader)
-        });
-        let reader = match pipe {
-            Ok(reader) => reader,
-            Err(error) => {
-                eprintln!("Could not read the dropped files: {error}");
-                offer.destroy();
-                self.send(DropEvent::Leave);
-                return;
-            }
-        };
-        let (sender, context, connection) = (
+        let (sender, context, connection, at) = (
             self.sender.clone(),
             self.context.clone(),
             self.connection.clone(),
+            self.position,
         );
         let read = move || {
-            let mut list = Vec::new();
-            let read = reader.take(MAX_LIST_BYTES).read_to_end(&mut list);
+            let payload = read_drop(&offer, &types, &connection);
             if offer.version() >= 3 {
                 offer.finish();
             }
             offer.destroy();
             let _ = connection.flush();
-            let paths = match read {
-                Ok(_) => file_paths(&String::from_utf8_lossy(&list)),
+            let _ = sender.send(match payload {
+                Ok(Some(payload)) => DropEvent::Drop(payload, at),
+                Ok(None) => DropEvent::Leave,
                 Err(error) => {
-                    eprintln!("Could not read the dropped files: {error}");
-                    Vec::new()
+                    eprintln!("Could not read the drop: {error}");
+                    DropEvent::Leave
                 }
-            };
-            let _ = sender.send(if paths.is_empty() {
-                DropEvent::Leave
-            } else {
-                DropEvent::Drop(paths)
             });
             context.request_repaint();
         };
@@ -307,10 +332,69 @@ impl DropState {
             .name("file-drop-read".into())
             .spawn(read)
         {
-            eprintln!("Could not read the dropped files: {error}");
+            eprintln!("Could not read the drop: {error}");
             self.send(DropEvent::Leave);
         }
     }
+}
+
+/// Reads one type of an offer, up to `limit` bytes.
+fn receive(
+    offer: &wl_data_offer::WlDataOffer,
+    mime: &str,
+    connection: &Connection,
+    limit: u64,
+) -> std::io::Result<Vec<u8>> {
+    let (reader, writer) = std::io::pipe()?;
+    offer.receive(mime.into(), std::os::fd::AsFd::as_fd(&writer));
+    // The source must hold the only open write end, or the read never ends.
+    connection
+        .flush()
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    drop(writer);
+    let mut bytes = Vec::new();
+    // One byte past the limit tells a full read from a cut-off one.
+    reader.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(std::io::Error::other(format!(
+            "{mime} is larger than {limit} bytes"
+        )));
+    }
+    Ok(bytes)
+}
+
+/// Local files if the drop names any, else an image's bytes, else whether it held remote links.
+fn read_drop(
+    offer: &wl_data_offer::WlDataOffer,
+    types: &[String],
+    connection: &Connection,
+) -> std::io::Result<Option<Payload>> {
+    let mut remote = false;
+    if types.iter().any(|t| t == URI_LIST) {
+        let list = receive(offer, URI_LIST, connection, MAX_LIST_BYTES)?;
+        let list = String::from_utf8_lossy(&list);
+        let paths = file_paths(&list);
+        if !paths.is_empty() {
+            return Ok(Some(Payload::Files(paths)));
+        }
+        remote = list
+            .lines()
+            .any(|line| line.trim().starts_with("http:") || line.trim().starts_with("https:"));
+    }
+    if let Some(mime) = image_type(types) {
+        let bytes = receive(offer, mime, connection, MAX_IMAGE_BYTES)?;
+        if !bytes.is_empty() {
+            return Ok(Some(Payload::Image(mime, bytes)));
+        }
+    }
+    Ok(remote.then_some(Payload::Remote))
+}
+
+/// The most preferred image type an offer comes in.
+fn image_type(types: &[String]) -> Option<&'static str> {
+    IMAGE_TYPES
+        .into_iter()
+        .find(|mime| types.iter().any(|t| t == mime))
 }
 
 /// The local files in a `text/uri-list`: one URI a line, `#` lines are comments.
@@ -395,31 +479,42 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for DropState {
             wl_data_device::Event::Enter {
                 serial,
                 surface,
+                x,
+                y,
                 id,
-                ..
             } => {
                 state.end_drag();
                 let Some(offer) = id else {
                     return;
                 };
-                let files = surface.id().as_ptr() as usize == state.surface
-                    && state
-                        .offers
-                        .get(&offer.id())
-                        .is_some_and(|(_, types)| types.iter().any(|t| t == URI_LIST));
-                if !files {
-                    // Another window's drag, or one that is not files: refuse it.
+                let types = state
+                    .offers
+                    .remove(&offer.id())
+                    .map(|(_, types)| types)
+                    .unwrap_or_default();
+                let accepted = if types.iter().any(|t| t == URI_LIST) {
+                    Some(URI_LIST)
+                } else {
+                    image_type(&types)
+                };
+                let accepted = accepted.filter(|_| surface.id().as_ptr() as usize == state.surface);
+                let Some(accepted) = accepted else {
+                    // Another window's drag, or one with neither files nor an image: refuse it.
                     offer.accept(serial, None);
-                    state.forget(&offer);
+                    offer.destroy();
                     return;
-                }
-                offer.accept(serial, Some(URI_LIST.into()));
+                };
+                offer.accept(serial, Some(accepted.into()));
                 if offer.version() >= 3 {
                     let copy = wl_data_device_manager::DndAction::Copy;
                     offer.set_actions(copy, copy);
                 }
-                state.drag = Some(offer);
+                state.position = egui::pos2(x as f32, y as f32);
+                state.drag = Some((offer, types));
                 state.send(DropEvent::Hover);
+            }
+            wl_data_device::Event::Motion { x, y, .. } => {
+                state.position = egui::pos2(x as f32, y as f32);
             }
             wl_data_device::Event::Leave => state.end_drag(),
             wl_data_device::Event::Drop => state.take_drop(),
