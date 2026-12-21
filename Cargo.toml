@@ -66,6 +66,9 @@ wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }
 x11rb = { version = "0.13", features = ["xinput"] }
+# Clipboard images other than PNG on Wayland (src/app/clipboard_linux.rs): arboard reads only
+# PNG. The version arboard already uses.
+wl-clipboard-rs = "0.9.3"
 # Blocking the network for plugins (src/plugins/sandbox.rs). Pinned: its
 # `apply_filter` runs between fork and exec and was audited for this version.
 seccompiler = "=0.5.0"

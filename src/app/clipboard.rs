@@ -7,6 +7,10 @@ use url::Url;
 use uuid::Uuid;
 use xuan::{document::validate_size, io, operations};
 
+#[cfg(target_os = "linux")]
+#[path = "clipboard_linux.rs"]
+mod linux;
+
 use super::{Document, EditorApp, Layer, Point, Session};
 
 pub(super) enum ClipboardContent {
@@ -103,17 +107,8 @@ fn read_clipboard(
     {
         return Ok(ClipboardContent::Files(native_file_paths(paths)?));
     }
-    match clipboard.get_image() {
-        Ok(data) => {
-            let width = u32::try_from(data.width)?;
-            let height = u32::try_from(data.height)?;
-            validate_size(width, height)?;
-            let pixels = RgbaImage::from_raw(width, height, data.bytes.into_owned())
-                .context(tr("Invalid clipboard image pixels"))?;
-            return Ok(ClipboardContent::Image(pixels));
-        }
-        Err(arboard::Error::ContentNotAvailable) => {}
-        Err(error) => return Err(error).context(tr("Could not read the clipboard image")),
+    if let Some(pixels) = system_image(clipboard)? {
+        return Ok(ClipboardContent::Image(pixels));
     }
     if let Ok(text) = clipboard.get_text()
         && let Some(paths) = file_paths(&text)
@@ -121,6 +116,43 @@ fn read_clipboard(
         return Ok(ClipboardContent::Files(paths));
     }
     Ok(ClipboardContent::Empty)
+}
+
+/// The clipboard's image: PNG through arboard, and on Linux, where arboard reads
+/// nothing else, JPEG, WebP, GIF or BMP when there is no PNG.
+fn system_image(clipboard: &mut arboard::Clipboard) -> Result<Option<RgbaImage>> {
+    match clipboard.get_image() {
+        Ok(data) => {
+            let width = u32::try_from(data.width)?;
+            let height = u32::try_from(data.height)?;
+            validate_size(width, height)?;
+            let pixels = RgbaImage::from_raw(width, height, data.bytes.into_owned())
+                .context(tr("Invalid clipboard image pixels"))?;
+            return Ok(Some(pixels));
+        }
+        Err(arboard::Error::ContentNotAvailable) => {}
+        Err(error) => return Err(error).context(tr("Could not read the clipboard image")),
+    }
+    #[cfg(target_os = "linux")]
+    match linux::image() {
+        Ok(Some((_, bytes))) => {
+            return decode_image(&bytes)
+                .map(Some)
+                .context(tr("Could not read the clipboard image"));
+        }
+        Ok(None) => {}
+        // Text or files may still paste; the image types were only a fallback.
+        Err(error) => eprintln!("Could not read a non-PNG clipboard image: {error:#}"),
+    }
+    Ok(None)
+}
+
+/// Decodes an encoded image, refusing sizes Xuan cannot hold before decoding it.
+fn decode_image(bytes: &[u8]) -> Result<RgbaImage> {
+    let reader = || image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format();
+    let (width, height) = reader()?.into_dimensions()?;
+    validate_size(width, height)?;
+    Ok(reader()?.decode()?.to_rgba8())
 }
 
 impl EditorApp {
@@ -139,12 +171,8 @@ impl EditorApp {
         {
             self.connect_clipboard();
             if let Some(clipboard) = &mut self.system_clipboard {
-                let image = clipboard.get_image().ok()?;
-                let size = [
-                    u32::try_from(image.width).ok()?,
-                    u32::try_from(image.height).ok()?,
-                ];
-                return validate_size(size[0], size[1]).is_ok().then_some(size);
+                let image = system_image(clipboard).ok()??;
+                return Some([image.width(), image.height()]);
             }
         }
         let (pixels, _) = self.clipboard.as_ref()?;
