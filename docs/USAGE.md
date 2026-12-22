@@ -593,6 +593,12 @@ have are removed with their photos, and new cells start empty. The canvas keeps 
 **Image → Canvas Size…** first to change it). The layout is saved in the project
 ([format version 16](FORMAT.md#collages-version-16)).
 
+### Pasting images
+
+**Edit → Paste** (Ctrl+V) adds the clipboard's image as a new layer, or each copied
+image file as its own layer, in one undo step. On Linux the clipboard image may
+be PNG, WebP, BMP, JPEG or GIF; PNG is used when a program offers several.
+
 ### Drag and drop
 
 Drag image, Photoshop, OpenRaster or RAW files onto the window to add them. With no document open they
